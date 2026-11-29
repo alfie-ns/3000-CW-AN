@@ -42,6 +42,7 @@ FAKE_CAPTIONS = [  # out of order, to check the model's ordering
 
 # NOTE: Tests for fetch_transcript function, ensuring correct storage then handling of YouTube transcripts.
 
+@patch('briefs.transcripts.video_info', new=lambda youtube_id: {})  # no real yt-dlp calls, lambda to return empty dict
 @patch('briefs.transcripts.YouTubeTranscriptApi')  # no real YouTube calls
 class FetchTranscriptTests(TestCase):
 
@@ -89,6 +90,7 @@ def lines(count, seconds=5.0, words=10):  # evenly spaced fake caption lines
     return [FetchedTranscriptSnippet(text=' '.join(['w'] * words), start=i * seconds, duration=seconds) for i in range(count)]
 
 
+@patch('briefs.transcripts.video_info', new=lambda youtube_id: {})  # no real yt-dlp calls
 class CutPartsTests(TestCase):
 
     def test_short_video_is_one_part(self):
@@ -152,6 +154,7 @@ class YouTubeIdTests(TestCase):
 
 # NOTE: Tests for POST /api/videos/, i.e., what the app gets back for each link
 
+@patch('briefs.transcripts.video_info', new=lambda youtube_id: {})  # no real yt-dlp calls
 @patch('briefs.transcripts.YouTubeTranscriptApi')  # no real YouTube calls
 class VideoEndpointTests(APITestCase):
 
