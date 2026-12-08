@@ -7,6 +7,7 @@ from xml.etree.ElementTree import ParseError
 from django.shortcuts import render
 from openai import APIConnectionError, AuthenticationError, OpenAIError, PermissionDeniedError, RateLimitError
 from requests import RequestException
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from youtube_transcript_api import (
@@ -14,10 +15,10 @@ from youtube_transcript_api import (
     RequestBlocked, TranscriptsDisabled, VideoUnavailable, VideoUnplayable, YouTubeRequestFailed,
 )
 
-from .models import Video
+from .models import Question, Video
 from .res import ask
 from .serialisers import VideoSerializer
-from .transcripts import fetch_transcript
+from .transcripts import fetch_transcript, fully_stored
 
  
 # Create your views here.
@@ -119,3 +120,18 @@ class AskView(APIView):
             'seconds': round(time.monotonic() - start, 1),  # effort trade-off
             'reasoning_tokens': usage.output_tokens_details.reasoning_tokens if usage else None,
         })
+
+
+class QuestionView(APIView):
+    permission_classes = [IsAuthenticated]  # a question belongs to someone's history
+
+    def post(self, request, youtube_id):
+        text = request.data.get('text') if isinstance(request.data, dict) else None
+        if not isinstance(text, str) or not text.strip():
+            return Response({'detail': 'Ask a question'}, status=400)
+        video = Video.objects.filter(youtube_id=youtube_id).first()
+        if video is None or not fully_stored(video):  # sending the link again rebuilds it
+            return Response({'detail': 'Send the video link first'}, status=404)
+
+        question = Question.objects.create(user=request.user, video=video, text=text.strip())
+        return Response({'id': question.id, 'text': question.text}, status=201)
