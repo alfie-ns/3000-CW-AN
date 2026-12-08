@@ -1,6 +1,7 @@
 from unittest.mock import patch
 from xml.etree.ElementTree import ParseError
 
+from django.contrib.auth.models import User
 from django.test import TestCase
 from requests import ConnectionError
 from rest_framework.test import APITestCase
@@ -9,7 +10,7 @@ from youtube_transcript_api import (
     PoTokenRequired, TranscriptsDisabled, VideoUnavailable,
 )
 
-from .models import Video, TranscriptSegment, Part
+from .models import Video, TranscriptSegment, Part, Question
 from .parts import MAX_SECONDS, MAX_WORDS, cut_parts
 from .transcripts import fetch_transcript
 from .views import youtube_id_from
@@ -274,3 +275,37 @@ class AskEndpointTests(APITestCase):
                 response = self.ask({'question': 'Why?'})
                 self.assertEqual(response.status_code, code)
                 self.assertIn('detail', response.data)
+
+
+# NOTE: Tests for POST /api/videos/<id>/questions/, i.e., saving a question against a video
+
+@patch('briefs.transcripts.YouTubeTranscriptApi')  # no real YouTube calls
+class QuestionEndpointTests(APITestCase):
+
+    def setUp(self):
+        self.user = User.objects.create_user('tester', password='not-a-real-password')
+
+    def ask(self, body, youtube_id='abcdefghijk'):
+        return self.client.post(f'/api/videos/{youtube_id}/questions/', body, format='json')
+
+    def test_anonymous_question_is_refused(self, api):
+        response = self.ask({'text': 'what is a neuron?'})
+        self.assertEqual(response.status_code, 403)  # DRF's session login answers 403, not 401
+        self.assertFalse(Question.objects.exists())
+
+    def test_logged_in_question_is_saved(self, api):
+        api.return_value.fetch.return_value = FAKE_CAPTIONS
+        self.client.post('/api/videos/', {'url': 'abcdefghijk'}, format='json')
+        self.client.force_login(self.user)
+        response = self.ask({'text': ' what is a neuron? '})
+
+        self.assertEqual(response.status_code, 201)
+        question = Question.objects.get()
+        self.assertEqual((question.user, question.text), (self.user, 'what is a neuron?'))
+
+    def test_unknown_video_or_empty_question(self, api):
+        self.client.force_login(self.user)
+        self.assertEqual(self.ask({'text': 'hello?'}, 'zzzzzzzzzzz').status_code, 404)
+        for body in [{'text': ''}, {'text': '   '}, {}, {'text': 42}, ['not', 'a', 'dict']]:
+            with self.subTest(body=body):
+                self.assertEqual(self.ask(body).status_code, 400)
