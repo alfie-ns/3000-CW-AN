@@ -1,5 +1,7 @@
 from openai import OpenAI
 
+from .ranking import top_parts
+
 ''''
 TODO:
 - [X] `gpt-6.1-terra` at max effort
@@ -26,9 +28,10 @@ def build_prompt(video, question):  # video-or-question rebuilt
     if not parts:
         raise ValueError(f'{video} has no parts yet; fetch its transcript first')
     length = clock(max(part.end for part in parts))  # from the latest *end*, not the last part's (overlapping captions mean the last part may not indeed end last)
-    numbered = '\n\n'.join(f'[{part.id}] {clock(part.start)}-{clock(part.end)}\n{part.text}' for part in parts)
-    # return the video first, followed by the question, so the video's start is efficiently reuse-cached for subsequent questions
-    return RULES, f'Video: "{video.title}", {length} long, cut into {len(parts)} parts.\n\nParts:\n{numbered}\n\nQuestion: {question}'
+    top = top_parts(parts, question)  # Jev's picks for this question, in video order
+    numbered = '\n\n'.join(f'[{part.id}] {clock(part.start)}-{clock(part.end)}\n{part.text}' for part in top) # format the top parts with their IDs and timestamps
+    # return the selected video parts first, followed by the question
+    return RULES, f'Video: "{video.title}", {length} long, cut into {len(parts)} parts, of which the {len(top)} most relevant to the question are below.\n\nParts:\n{numbered}\n\nQuestion: {question}'
 
 
 def ask(video, question):

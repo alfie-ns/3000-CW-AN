@@ -10,6 +10,7 @@ from requests import RequestException
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from typesafe_sdk import TypeSafeAPIConnectionError, TypeSafeAuthenticationError, TypeSafeError, TypeSafePermissionDeniedError, TypeSafeRateLimitError
 from youtube_transcript_api import (
     AgeRestricted, CouldNotRetrieveTranscript, InvalidVideoId, NoTranscriptFound,
     RequestBlocked, TranscriptsDisabled, VideoUnavailable, VideoUnplayable, YouTubeRequestFailed,
@@ -38,6 +39,13 @@ ASK_ERRORS = [  # specific first, the SDK's catch-all last
     (RateLimitError, 503, 'The AI service is busy or out of credit; try again'),
     (APIConnectionError, 503, 'The AI service could not be reached; try again'),  # timeouts too
     (OpenAIError, 502, 'The AI service could not answer; try again'),  # a missing key lands here
+]
+
+RANK_ERRORS = [  # check specific Jev errors before the catch-all
+    ((TypeSafeAuthenticationError, TypeSafePermissionDeniedError), 503, 'The ranking service is not set up; check the API key'),
+    (TypeSafeRateLimitError, 503, 'The ranking service is busy or out of credit; try again'),
+    (TypeSafeAPIConnectionError, 503, 'The ranking service could not be reached; try again'),  # timeouts too
+    (TypeSafeError, 502, 'The ranking service could not rank the video; try again'),  # a missing key lands here
 ]
 
 log = logging.getLogger(__name__)
@@ -105,9 +113,9 @@ class AskView(APIView):
         start = time.monotonic()
         try:
             response = ask(video, question.strip())
-        except OpenAIError as e:
-            log.warning('OpenAI failed for %s: %r', youtube_id, e)  # the app only sees the detail
-            for kinds, code, message in ASK_ERRORS:
+        except (OpenAIError, TypeSafeError) as e:
+            log.warning('OpenAI or Jev failed: %s', type(e).__name__)  # the app only sees the detail
+            for kinds, code, message in ASK_ERRORS + RANK_ERRORS:
                 if isinstance(e, kinds):
                     return Response({'detail': message}, status=code)
 

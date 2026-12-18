@@ -1,10 +1,11 @@
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from xml.etree.ElementTree import ParseError
 
 from django.contrib.auth.models import User
 from django.test import TestCase
 from requests import ConnectionError
 from rest_framework.test import APITestCase
+from typesafe_sdk import TypeSafeAPIConnectionError, TypeSafeError
 from youtube_transcript_api import (
     AgeRestricted, FetchedTranscriptSnippet, InvalidVideoId, IpBlocked, NoTranscriptFound,
     PoTokenRequired, TranscriptsDisabled, VideoUnavailable,
@@ -12,6 +13,7 @@ from youtube_transcript_api import (
 
 from .models import Video, TranscriptSegment, Part, Question
 from .parts import MAX_SECONDS, MAX_WORDS, cut_parts
+from .ranking import TOP, score_parts, top_parts
 from .transcripts import fetch_transcript
 from .views import youtube_id_from
 
@@ -248,7 +250,7 @@ class AskEndpointTests(APITestCase):
         sent = openai.return_value.responses.create.call_args.kwargs
         self.assertEqual((sent['model'], sent['reasoning']), ('gpt-6.1-terra', {'effort': 'max'}))
         self.assertTrue(sent['input'].startswith('Video: "Test video", 0:05 long'))
-        self.assertTrue(sent['input'].endswith('Question: What is it about?'))  # last, so the start caches
+        self.assertTrue(sent['input'].endswith('Question: What is it about?'))  # the question follows the selected parts
 
     def test_empty_answer_returns_502_and_missing_usage_is_none(self, openai):
         reply = openai.return_value.responses.create.return_value
@@ -309,3 +311,69 @@ class QuestionEndpointTests(APITestCase):
         for body in [{'text': ''}, {'text': '   '}, {}, {'text': 42}, ['not', 'a', 'dict']]:
             with self.subTest(body=body):
                 self.assertEqual(self.ask(body).status_code, 400)
+
+
+# NOTE: Tests for top_parts, i.e., which parts Jev passes on to the answering AI
+
+class RankingTests(APITestCase):
+
+    def setUp(self):
+        self.video = Video.objects.create(youtube_id='abcdefghijk', title='Test video')
+        self.scores = [0.80, 0.10, 0.60, 0.95, 0.20, 0.70, 0.55, 0.15, 0.90, 0.05, 0.85, 0.65]
+        self.parts = [Part.objects.create(video=self.video, start=i * 60.0, end=i * 60.0 + 60, text=f'part {i}') for i in range(len(self.scores))]
+
+    def mock_jev(self, jev):
+        # Jev calls can run in any order, so look up each score by the part's text.
+        scores = {part.text: score for part, score in zip(self.parts, self.scores, strict=True)}
+
+        def answer(*, state, questions):
+            return Mock(nouls={'relevant': Mock(noul=scores[state['part']])})
+
+        system_one = jev.return_value.__enter__.return_value.system_one
+        system_one.side_effect = answer
+        return system_one
+
+    def test_short_video_passes_every_part_without_calling_jev(self):
+        with patch('briefs.ranking.TypeSafeClient') as jev:
+            self.assertEqual(top_parts(self.parts[:TOP], 'Why?'), self.parts[:TOP])
+        jev.assert_not_called()
+
+    def test_keeps_the_highest_scored_parts_in_video_order(self):
+        with patch('briefs.ranking.score_parts', return_value=[i / 100 for i in range(TOP + 4)]):  # later parts score higher
+            self.assertEqual(top_parts(self.parts, 'Why?'), self.parts[4:])
+
+    @patch('briefs.ranking.TypeSafeClient')
+    def test_each_part_is_scored_against_the_question(self, jev):
+        system_one = self.mock_jev(jev)
+        self.assertEqual(score_parts(self.parts, 'Why?'), self.scores)
+        self.assertCountEqual(
+            [call.kwargs['state'] for call in system_one.call_args_list],
+            [{'question': 'Why?', 'part': part.text} for part in self.parts],
+        )
+
+    @patch('briefs.res.OpenAI')
+    @patch('briefs.ranking.TypeSafeClient')
+    def test_ask_sends_only_the_best_eight_parts_to_openai_in_video_order(self, jev, openai):
+        self.mock_jev(jev)
+        create = openai.return_value.responses.create
+        create.return_value = Mock(output_text='An answer', usage=None)
+        response = self.client.post('/api/videos/abcdefghijk/ask/', {'question': 'Why?'}, format='json') # send a POST request to the ask endpoint with the question 'Why?'
+        self.assertEqual(response.status_code, 200)
+        create.assert_called_once()
+
+        # Parts 1, 4, 7 and 9 scored lowest. Keep the others in video order, with their original IDs and times.
+        prompt = create.call_args.kwargs['input']
+        selected = prompt.partition('\n\nParts:\n')[2].partition('\n\nQuestion:')[0]
+        expected = [
+            f'[{self.parts[i].id}] {i}:00-{i + 1}:00\npart {i}'
+            for i in (0, 2, 3, 5, 6, 8, 10, 11)
+        ]
+        self.assertEqual(selected, '\n\n'.join(expected))
+
+    def test_jev_failures_map_to_status_codes(self):  # never a 500, and OpenAI is not reached
+        for error, code in [(TypeSafeAPIConnectionError('down'), 503), (TypeSafeError('no key'), 502)]:
+            with self.subTest(error=type(error).__name__), patch('briefs.ranking.score_parts', side_effect=error), patch('briefs.res.OpenAI') as openai:
+                response = self.client.post('/api/videos/abcdefghijk/ask/', {'question': 'Why?'}, format='json')
+                self.assertEqual(response.status_code, code)
+                self.assertIn('detail', response.data)
+                openai.assert_not_called()
