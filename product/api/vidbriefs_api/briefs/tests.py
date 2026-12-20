@@ -403,6 +403,7 @@ class AskEndpointTests(APITestCase):
 
 # NOTE: Tests for POST /api/videos/<id>/questions/, i.e., saving a question against a video
 
+@patch('briefs.transcripts.video_info', new=lambda youtube_id: {}) # mock video_info to avoid real yt-dlp calls
 @patch('briefs.transcripts.YouTubeTranscriptApi')  # no real YouTube calls
 class QuestionEndpointTests(APITestCase):
 
