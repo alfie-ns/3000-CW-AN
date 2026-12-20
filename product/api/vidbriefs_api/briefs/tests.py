@@ -230,13 +230,18 @@ class VideoEndpointTests(APITestCase):
         self.assertFalse(Video.objects.exists())
 
 
+# NOTE: Tests for find_quote, i.e., which words from the captions we can put in speech marks
+
 class QuoteTests(TestCase):
 
     def test_keeps_the_original_caption_spelling_and_punctuation(self):
+        # keep the lower-case w and straight apostrophe from the captions even if the AI writes “We can’t”
         self.assertEqual(find_quote("we can't\nstop now", 'We can’t stop'), "we can't stop")
+        # keep all three full stops even though there's no space before 'Next'
         self.assertEqual(find_quote('Wait...Next step.', 'Wait...'), 'Wait...')
 
     def test_cannot_quote_part_of_a_number_or_compound_word(self):
+        # e.g. we can quote '0.5' in full but taking the '5' on its own changes the value
         for text, quote in [('0.5', '5'), ('100,000', '100'), ('non-toxic', 'toxic'),
                             ('1.5M', '1.5'), ('2.5-inch', '2.5'), ('v2.0', '0'), ('30-40.5', '5'),
                             ('-5 degrees', '5 degrees'), ('.5 seconds', '5 seconds'), ('gpt-6.1-terra', 'gpt-6')]:
@@ -245,6 +250,7 @@ class QuoteTests(TestCase):
                 self.assertEqual(find_quote(text, text), text)
 
     def test_repeated_words_can_overlap_an_invalid_first_match(self):
+        # the first 'over' is part of 'moreover', so the second 'over' starts the quote we want
         self.assertEqual(find_quote('moreover and over and over', 'over and over'), 'over and over')
         self.assertEqual(find_quote('one-step by step by step', 'step by step'), 'step by step')
 
@@ -253,6 +259,7 @@ class QuoteTests(TestCase):
 
 @patch('briefs.res.OpenAI')  # no real OpenAI calls
 class AskEndpointTests(APITestCase):
+    # these videos only have one or two parts, so top_parts skips Jev anyway
 
     def setUp(self):
         self.video = Video.objects.create(youtube_id='abcdefghijk', title='Test video')
@@ -262,7 +269,9 @@ class AskEndpointTests(APITestCase):
         return self.client.post(f'/api/videos/{youtube_id}/ask/', body, format='json')
 
     def test_answers_with_terra_at_max_effort(self, openai):
+        # openai.return_value is what we'd get back from OpenAI() in res.py
         parse = openai.return_value.responses.parse
+        # leave the speech marks and [ID] out of the mock to check VidBriefs adds them
         point = Point(explanation='It warns of danger.', quote='first part is unsafe', part_id=self.part.id)
         parse.return_value = Mock(status='completed', output_parsed=Answer(points=[point]))
         parse.return_value.usage.output_tokens_details.reasoning_tokens = 42
@@ -279,6 +288,7 @@ class AskEndpointTests(APITestCase):
 
     def test_no_evidence_needs_no_quote_and_missing_usage_is_none(self, openai):
         reply = openai.return_value.responses.parse.return_value
+        # the captions say nothing about a race, so an empty list is a valid answer here
         reply.status, reply.output_parsed, reply.usage = 'completed', Answer(points=[]), None
         response = self.ask({'question': 'Who won the race?'})
         self.assertEqual((response.status_code, response.data['reasoning_tokens']), (200, None))
@@ -288,10 +298,12 @@ class AskEndpointTests(APITestCase):
         reply = openai.return_value.responses.parse.return_value
         reply.status, reply.output_parsed = 'completed', None
         self.assertEqual(self.ask({'question': 'Why?'}).status_code, 502)
+        # this time we did get a list back, but OpenAI didn't finish the answer
         reply.status, reply.output_parsed = 'incomplete', Answer(points=[])
         self.assertEqual(self.ask({'question': 'Why?'}).status_code, 502)
 
     def test_malformed_output_returns_502_without_logging_content(self, openai):
+        # get a real Pydantic error as it includes the text we want kept out of the logs
         with self.assertRaises(ValidationError) as malformed:
             Answer.model_validate_json('private invalid output')
         openai.return_value.responses.parse.side_effect = malformed.exception
@@ -304,6 +316,7 @@ class AskEndpointTests(APITestCase):
     def test_explanation_allows_code_but_no_extra_quotes_or_citations(self, openai):
         reply = openai.return_value.responses.parse.return_value
         reply.status, reply.usage = 'completed', None
+        # arr[0] and [] are fine, but [123] on its own looks like a part ID
         point = Point(explanation='Use arr[0] and [].', quote='first part', part_id=self.part.id)
         reply.output_parsed = Answer(points=[point])
         self.assertEqual(self.ask({'question': 'Why?'}).status_code, 200)
@@ -316,6 +329,7 @@ class AskEndpointTests(APITestCase):
         other = Part.objects.create(video=self.video, start=5, end=10, text="We can't do that.")
         reply = openai.return_value.responses.parse.return_value
         reply.status = 'completed'
+        # taking 'safe' from 'unsafe' or 'can' from "can't" would reverse the meaning
         for quote, part_id in [('first part', other.id), ('wrong words', self.part.id),
                                ('safe', self.part.id), (' ', self.part.id), ('first part', 999),
                                ('can', other.id), ('.', other.id)]:
@@ -404,6 +418,7 @@ class RankingTests(APITestCase):
     def setUp(self):
         self.video = Video.objects.create(youtube_id='abcdefghijk', title='Test video')
         self.scores = [0.80, 0.10, 0.60, 0.95, 0.20, 0.70, 0.55, 0.15, 0.90, 0.05, 0.85, 0.65]
+        # each part starts on the minute, e.g. 'part 2' runs from 2:00 to 3:00 and has its own database ID
         self.parts = [Part.objects.create(video=self.video, start=i * 60.0, end=i * 60.0 + 60, text=f'part {i}') for i in range(len(self.scores))]
 
     def mock_jev(self, jev):
@@ -411,13 +426,17 @@ class RankingTests(APITestCase):
         scores = {part.text: score for part, score in zip(self.parts, self.scores, strict=True)}
 
         def answer(*, state, questions):
+            # copy the way Jev returns the score, i.e. answered.nouls['relevant'].noul
             return Mock(nouls={'relevant': Mock(noul=scores[state['part']])})
 
+        # __enter__ returns the client we use as jev inside the with statement
         system_one = jev.return_value.__enter__.return_value.system_one
+        # call answer for each part so the mock can give each one a different score
         system_one.side_effect = answer
         return system_one
 
     def test_short_video_passes_every_part_without_calling_jev(self):
+        # at exactly eight parts there's nothing for Jev to leave out
         with patch('briefs.ranking.TypeSafeClient') as jev:
             self.assertEqual(top_parts(self.parts[:TOP], 'Why?'), self.parts[:TOP])
         jev.assert_not_called()
@@ -430,16 +449,19 @@ class RankingTests(APITestCase):
     def test_each_part_is_scored_against_the_question(self, jev):
         system_one = self.mock_jev(jev)
         self.assertEqual(score_parts(self.parts, 'Why?'), self.scores)
+        # each part should be sent once, regardless of which thread got there first
         self.assertCountEqual(
             [call.kwargs['state'] for call in system_one.call_args_list],
             [{'question': 'Why?', 'part': part.text} for part in self.parts],
         )
 
+    # @patch passes the mocks in from the bottom up, hence jev then openai
     @patch('briefs.res.OpenAI')
     @patch('briefs.ranking.TypeSafeClient')
     def test_ask_sends_only_the_best_eight_parts_to_openai_in_video_order(self, jev, openai):
         self.mock_jev(jev)
         parse = openai.return_value.responses.parse
+        # mock a reply quoting part 11 as it's one of the eight we expect OpenAI to see
         point = Point(explanation='The final section.', quote='part 11', part_id=self.parts[11].id)
         parse.return_value = Mock(status='completed', output_parsed=Answer(points=[point]), usage=None)
         response = self.client.post('/api/videos/abcdefghijk/ask/', {'question': 'Why?'}, format='json') # send a POST request to the ask endpoint with the question 'Why?'
@@ -448,6 +470,7 @@ class RankingTests(APITestCase):
 
         # Parts 1, 4, 7 and 9 scored lowest. Keep the others in video order, with their original IDs and times.
         prompt = parse.call_args.kwargs['input']
+        # [2] takes everything after 'Parts:', then [0] stops just before 'Question:'
         selected = prompt.partition('\n\nParts:\n')[2].partition('\n\nQuestion:')[0]
         expected = [
             f'[{self.parts[i].id}] {i}:00-{i + 1}:00\npart {i}'
@@ -457,8 +480,10 @@ class RankingTests(APITestCase):
 
     @patch('briefs.res.OpenAI')
     def test_rejects_a_real_quote_from_a_part_jev_left_out(self, openai):
+        # part 1 is in the transcript but didn't make the top eight
         point = Point(explanation='Excluded.', quote='part 1', part_id=self.parts[1].id)
         openai.return_value.responses.parse.return_value = Mock(status='completed', output_parsed=Answer(points=[point]))
+        # mock the scores so top_parts still has to pick the eight parts itself
         with patch('briefs.ranking.score_parts', return_value=self.scores):
             response = self.client.post('/api/videos/abcdefghijk/ask/', {'question': 'Why?'}, format='json')
         self.assertEqual(response.status_code, 502)
