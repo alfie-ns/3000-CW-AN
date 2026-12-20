@@ -26,6 +26,7 @@ VidBriefs adds the speech marks and part number.
 If the parts do not answer the question, return an empty list of points.'''
 
 
+# ask for the quote and its part ID separately so we can check both before adding the speech marks
 class Point(BaseModel):
     explanation: str
     quote: str
@@ -53,10 +54,16 @@ def build_prompt(video, question):  # video-or-question rebuilt
     numbered = '\n\n'.join(f'[{part.id}] {clock(part.start)}-{clock(part.end)}\n{part.text}' for part in top) # format the top parts with their IDs and timestamps
     # return the selected video parts first, followed by the question
     prompt = f'Video: "{video.title}", {length} long, cut into {len(parts)} parts, of which the {len(top)} most relevant to the question are below.\n\nParts:\n{numbered}\n\nQuestion: {question}'
+    # check quotes against the exact parts we sent to OpenAI without asking Jev again
     return prompt, top
 
 
 # keep words and numbers intact, e.g. don't take "5 degrees" from "-5 degrees"
+# '−' is a minus, '‐' and '‑' are hyphens and '-' can be either in the captions
+# keep a leading sign or dot before a digit, e.g. -.5
+# don't count the last dot in 'Wait...5 steps' as a decimal point, or the plus in 'x+5' as a sign
+# only join across a full stop or comma between digits, e.g. 1.5 or 100,000
+# the last bit can repeat, e.g. to keep 'gpt-6.1-terra' as one word
 WORD = re.compile(r"""
     (?:(?<![\w.])[+−-]?\.? (?=\d))?
     \w+
@@ -68,16 +75,22 @@ WORD = re.compile(r"""
 
 def find_quote(text, quote):
     # a sentence can be split over several captions
+    # a caption itself can have line breaks and extra spaces in it as well
     original = ' '.join(text.split())
+    # ’ and ' are one character each, so we can use the same start and end positions in original
     source = original.replace('’', "'")
     phrase = ' '.join(quote.split()).replace('’', "'")
+    # reject empty quotes and punctuation on its own, e.g. a full stop
     if not any(char.isalnum() for char in phrase):
         return None
 
+    # mark where a quote would cut through a word, e.g. between 'un' and 'safe' in 'unsafe'
     inside_word = set()
     for word in WORD.finditer(source):
+        # leave both ends free so we can still quote the whole word
         inside_word.update(range(word.start() + 1, word.end()))
 
+    # escape the full stops in 'Wait...' so they can't stand for any three characters
     pattern = re.compile(re.escape(phrase), re.IGNORECASE)
     start = 0
     while match := pattern.search(source, start):
@@ -93,14 +106,17 @@ def format_answer(points, parts):
     if not points:
         return 'The selected parts of the video do not answer this question.'
 
+    # look up just the parts OpenAI saw, using their original IDs
     sources = {part.id: part.text for part in parts}
     lines = []
     for point in points:
         explanation = ' '.join(point.explanation.split())
+        # reject extra double speech marks and IDs like [123] but still allow arr[0]
         if not explanation or re.search(r'["“”]|(?<!\w)\[\d+\]', explanation):
             raise UnverifiedAnswer('Missing explanation or extra quotation or citation')
         if point.part_id not in sources:
             raise UnverifiedAnswer('The cited part was not in the prompt')
+        # finding the words in the cited part doesn't tell us whether the explanation is right
         quote = find_quote(sources[point.part_id], point.quote)
         if not quote:
             raise UnverifiedAnswer('The quote did not match the cited part')
@@ -111,6 +127,7 @@ def format_answer(points, parts):
 def ask(video, question):
     prompt, parts = build_prompt(video, question)
     try:
+        # Pydantic checks the format of the reply, whilst we check each quote against the captions
         response = OpenAI().responses.parse(  # made per call
             model=MODEL,
             reasoning={'effort': EFFORT},  # max reasoning effort
@@ -119,9 +136,11 @@ def ask(video, question):
             text_format=Answer,
         )
     except ValidationError as error:
+        # Pydantic's error can include the reply, so give the view a short message to log
         raise UnverifiedAnswer('Malformed answer') from error
     if response.status != 'completed':
         raise UnverifiedAnswer('Incomplete answer')
+    # an empty list of points is valid, whereas None means we didn't get a parsed answer
     if response.output_parsed is None:
         raise UnverifiedAnswer('No parsed answer')
     return format_answer(response.output_parsed.points, parts), response.usage

@@ -106,6 +106,7 @@ class AskView(APIView):
         if not isinstance(question, str) or not question.strip():
             return Response({'detail': 'Ask a question about the video'}, status=400)
 
+        # a video can be stored without any parts, in which case we can't build the prompt
         video = Video.objects.filter(youtube_id=youtube_id, parts__isnull=False).distinct().first()
         if video is None:  # the app sends the link to /api/videos/ first
             return Response({'detail': 'Send this video to /api/videos/ first'}, status=404)
@@ -116,9 +117,12 @@ class AskView(APIView):
         except UnverifiedAnswer as error:
             # leave the question and transcript out of the logs
             log.warning('Unverified answer: %s', error)
+            # reject the whole answer, e.g. for one wrong quote or an incomplete reply
             return Response({'detail': 'The AI service gave no verifiable answer; try again'}, status=502)
         except (OpenAIError, TypeSafeError) as e:
+            # just log the type as the error itself can include the service's reply
             log.warning('OpenAI or Jev failed: %s', type(e).__name__)  # the app only sees the detail
+            # ASK_ERRORS ends with OpenAIError and RANK_ERRORS with TypeSafeError, so we always get a match
             for kinds, code, message in ASK_ERRORS + RANK_ERRORS:
                 if isinstance(e, kinds):
                     return Response({'detail': message}, status=code)
@@ -126,6 +130,7 @@ class AskView(APIView):
         return Response({
             'answer': answer,
             'seconds': round(time.monotonic() - start, 1),  # effort trade-off
+            # if OpenAI leaves usage out we don't know how many tokens it used
             'reasoning_tokens': usage.output_tokens_details.reasoning_tokens if usage else None,
         })
 
