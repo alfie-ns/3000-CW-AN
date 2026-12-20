@@ -3,6 +3,7 @@ from xml.etree.ElementTree import ParseError
 
 from django.contrib.auth.models import User
 from django.test import TestCase
+from pydantic import ValidationError
 from requests import ConnectionError
 from rest_framework.test import APITestCase
 from typesafe_sdk import TypeSafeAPIConnectionError, TypeSafeError
@@ -14,6 +15,7 @@ from youtube_transcript_api import (
 from .models import Video, TranscriptSegment, Part, Question
 from .parts import MAX_SECONDS, MAX_WORDS, cut_parts
 from .ranking import TOP, score_parts, top_parts
+from .res import Answer, Point, find_quote
 from .transcripts import fetch_transcript
 from .views import youtube_id_from
 
@@ -228,6 +230,25 @@ class VideoEndpointTests(APITestCase):
         self.assertFalse(Video.objects.exists())
 
 
+class QuoteTests(TestCase):
+
+    def test_keeps_the_original_caption_spelling_and_punctuation(self):
+        self.assertEqual(find_quote("we can't\nstop now", 'We can’t stop'), "we can't stop")
+        self.assertEqual(find_quote('Wait...Next step.', 'Wait...'), 'Wait...')
+
+    def test_cannot_quote_part_of_a_number_or_compound_word(self):
+        for text, quote in [('0.5', '5'), ('100,000', '100'), ('non-toxic', 'toxic'),
+                            ('1.5M', '1.5'), ('2.5-inch', '2.5'), ('v2.0', '0'), ('30-40.5', '5'),
+                            ('-5 degrees', '5 degrees'), ('.5 seconds', '5 seconds'), ('gpt-6.1-terra', 'gpt-6')]:
+            with self.subTest(text=text):
+                self.assertIsNone(find_quote(text, quote))
+                self.assertEqual(find_quote(text, text), text)
+
+    def test_repeated_words_can_overlap_an_invalid_first_match(self):
+        self.assertEqual(find_quote('moreover and over and over', 'over and over'), 'over and over')
+        self.assertEqual(find_quote('one-step by step by step', 'step by step'), 'step by step')
+
+
 # NOTE: Tests for POST /api/videos/<youtube_id>/ask/, i.e., the AI's answer about a stored video
 
 @patch('briefs.res.OpenAI')  # no real OpenAI calls
@@ -235,30 +256,93 @@ class AskEndpointTests(APITestCase):
 
     def setUp(self):
         self.video = Video.objects.create(youtube_id='abcdefghijk', title='Test video')
-        Part.objects.create(video=self.video, start=0.0, end=5.0, text='first part')
+        self.part = Part.objects.create(video=self.video, start=0.0, end=5.0, text='The first\npart is unsafe.')
 
     def ask(self, body, youtube_id='abcdefghijk'):
         return self.client.post(f'/api/videos/{youtube_id}/ask/', body, format='json')
 
     def test_answers_with_terra_at_max_effort(self, openai):
-        openai.return_value.responses.create.return_value.output_text = 'an answer [1]'
-        openai.return_value.responses.create.return_value.usage.output_tokens_details.reasoning_tokens = 42
+        parse = openai.return_value.responses.parse
+        point = Point(explanation='It warns of danger.', quote='first part is unsafe', part_id=self.part.id)
+        parse.return_value = Mock(status='completed', output_parsed=Answer(points=[point]))
+        parse.return_value.usage.output_tokens_details.reasoning_tokens = 42
         response = self.ask({'question': 'What is it about?'})
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual((response.data['answer'], response.data['reasoning_tokens']), ('an answer [1]', 42))
-        sent = openai.return_value.responses.create.call_args.kwargs
+        self.assertEqual(response.data['answer'], f'It warns of danger. “first part is unsafe” [{self.part.id}]')
+        self.assertEqual(response.data['reasoning_tokens'], 42)
+        sent = parse.call_args.kwargs
+        self.assertIs(sent['text_format'], Answer)
         self.assertEqual((sent['model'], sent['reasoning']), ('gpt-6.1-terra', {'effort': 'max'}))
         self.assertTrue(sent['input'].startswith('Video: "Test video", 0:05 long'))
         self.assertTrue(sent['input'].endswith('Question: What is it about?'))  # the question follows the selected parts
 
-    def test_empty_answer_returns_502_and_missing_usage_is_none(self, openai):
-        reply = openai.return_value.responses.create.return_value
-        reply.output_text, reply.usage = '', None
-        self.assertEqual(self.ask({'question': 'Why?'}).status_code, 502)
-        reply.output_text = 'an answer [1]'
-        response = self.ask({'question': 'Why?'})
+    def test_no_evidence_needs_no_quote_and_missing_usage_is_none(self, openai):
+        reply = openai.return_value.responses.parse.return_value
+        reply.status, reply.output_parsed, reply.usage = 'completed', Answer(points=[]), None
+        response = self.ask({'question': 'Who won the race?'})
         self.assertEqual((response.status_code, response.data['reasoning_tokens']), (200, None))
+        self.assertEqual(response.data['answer'], 'The selected parts of the video do not answer this question.')
+
+    def test_missing_or_incomplete_answer_returns_502(self, openai):
+        reply = openai.return_value.responses.parse.return_value
+        reply.status, reply.output_parsed = 'completed', None
+        self.assertEqual(self.ask({'question': 'Why?'}).status_code, 502)
+        reply.status, reply.output_parsed = 'incomplete', Answer(points=[])
+        self.assertEqual(self.ask({'question': 'Why?'}).status_code, 502)
+
+    def test_malformed_output_returns_502_without_logging_content(self, openai):
+        with self.assertRaises(ValidationError) as malformed:
+            Answer.model_validate_json('private invalid output')
+        openai.return_value.responses.parse.side_effect = malformed.exception
+        with self.assertLogs('briefs.views', level='WARNING') as logs:
+            response = self.ask({'question': 'Why?'})
+        self.assertEqual(response.status_code, 502)
+        self.assertIn('Malformed answer', logs.output[0])
+        self.assertNotIn('private invalid output', logs.output[0])
+
+    def test_explanation_allows_code_but_no_extra_quotes_or_citations(self, openai):
+        reply = openai.return_value.responses.parse.return_value
+        reply.status, reply.usage = 'completed', None
+        point = Point(explanation='Use arr[0] and [].', quote='first part', part_id=self.part.id)
+        reply.output_parsed = Answer(points=[point])
+        self.assertEqual(self.ask({'question': 'Why?'}).status_code, 200)
+        for explanation in ['  ', 'An extra “quote”', 'Another source [123]']:
+            with self.subTest(explanation=explanation):
+                reply.output_parsed.points[0].explanation = explanation
+                self.assertEqual(self.ask({'question': 'Why?'}).status_code, 502)
+
+    def test_rejects_invented_quotes_and_wrong_part_ids(self, openai):
+        other = Part.objects.create(video=self.video, start=5, end=10, text="We can't do that.")
+        reply = openai.return_value.responses.parse.return_value
+        reply.status = 'completed'
+        for quote, part_id in [('first part', other.id), ('wrong words', self.part.id),
+                               ('safe', self.part.id), (' ', self.part.id), ('first part', 999),
+                               ('can', other.id), ('.', other.id)]:
+            with self.subTest(quote=quote, part_id=part_id):
+                point = Point(explanation='Check this.', quote=quote, part_id=part_id)
+                reply.output_parsed = Answer(points=[point])
+                response = self.ask({'question': 'What does it say?'})
+                self.assertEqual(response.status_code, 502)
+                self.assertNotIn('answer', response.data)
+
+    def test_checks_every_quote_against_its_own_part(self, openai):
+        other = Part.objects.create(video=self.video, start=5, end=10, text='Take the second path.')
+        points = [
+            Point(explanation='Avoid the first.', quote='first part is unsafe', part_id=self.part.id),
+            Point(explanation='Use the alternative.', quote='Take the second path.', part_id=other.id),
+        ]
+        reply = openai.return_value.responses.parse.return_value
+        reply.status, reply.usage = 'completed', None
+        reply.output_parsed = Answer(points=points)
+        response = self.ask({'question': 'Which path?'})
+        self.assertEqual(response.data['answer'], (
+            f'Avoid the first. “first part is unsafe” [{self.part.id}]\n\n'
+            f'Use the alternative. “Take the second path.” [{other.id}]'
+        ))
+        # only change the second quote so the first one still matches
+        reply.output_parsed.points[1].quote = 'Go straight ahead.'
+        self.assertEqual(self.ask({'question': 'Which path?'}).status_code, 502)
 
     def test_bad_question_or_unknown_video_never_calls_openai(self, openai):
         for body, youtube_id, code in [({}, 'abcdefghijk', 400), ({'question': '  '}, 'abcdefghijk', 400),
@@ -273,7 +357,7 @@ class AskEndpointTests(APITestCase):
         from openai import APIConnectionError, OpenAIError
         for error, code in [(APIConnectionError(request=None), 503), (OpenAIError('no key'), 502)]:
             with self.subTest(error=type(error).__name__):
-                openai.return_value.responses.create.side_effect = error
+                openai.return_value.responses.parse.side_effect = error
                 response = self.ask({'question': 'Why?'})
                 self.assertEqual(response.status_code, code)
                 self.assertIn('detail', response.data)
@@ -355,20 +439,29 @@ class RankingTests(APITestCase):
     @patch('briefs.ranking.TypeSafeClient')
     def test_ask_sends_only_the_best_eight_parts_to_openai_in_video_order(self, jev, openai):
         self.mock_jev(jev)
-        create = openai.return_value.responses.create
-        create.return_value = Mock(output_text='An answer', usage=None)
+        parse = openai.return_value.responses.parse
+        point = Point(explanation='The final section.', quote='part 11', part_id=self.parts[11].id)
+        parse.return_value = Mock(status='completed', output_parsed=Answer(points=[point]), usage=None)
         response = self.client.post('/api/videos/abcdefghijk/ask/', {'question': 'Why?'}, format='json') # send a POST request to the ask endpoint with the question 'Why?'
         self.assertEqual(response.status_code, 200)
-        create.assert_called_once()
+        parse.assert_called_once()
 
         # Parts 1, 4, 7 and 9 scored lowest. Keep the others in video order, with their original IDs and times.
-        prompt = create.call_args.kwargs['input']
+        prompt = parse.call_args.kwargs['input']
         selected = prompt.partition('\n\nParts:\n')[2].partition('\n\nQuestion:')[0]
         expected = [
             f'[{self.parts[i].id}] {i}:00-{i + 1}:00\npart {i}'
             for i in (0, 2, 3, 5, 6, 8, 10, 11)
         ]
         self.assertEqual(selected, '\n\n'.join(expected))
+
+    @patch('briefs.res.OpenAI')
+    def test_rejects_a_real_quote_from_a_part_jev_left_out(self, openai):
+        point = Point(explanation='Excluded.', quote='part 1', part_id=self.parts[1].id)
+        openai.return_value.responses.parse.return_value = Mock(status='completed', output_parsed=Answer(points=[point]))
+        with patch('briefs.ranking.score_parts', return_value=self.scores):
+            response = self.client.post('/api/videos/abcdefghijk/ask/', {'question': 'Why?'}, format='json')
+        self.assertEqual(response.status_code, 502)
 
     def test_jev_failures_map_to_status_codes(self):  # never a 500, and OpenAI is not reached
         for error, code in [(TypeSafeAPIConnectionError('down'), 503), (TypeSafeError('no key'), 502)]:

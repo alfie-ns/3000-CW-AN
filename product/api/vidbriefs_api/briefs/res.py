@@ -1,4 +1,7 @@
+import re
+
 from openai import OpenAI
+from pydantic import BaseModel, ValidationError
 
 from .ranking import top_parts
 
@@ -12,11 +15,29 @@ TODO:
 MODEL = 'gpt-6.1-terra'
 EFFORT = 'max'
 
-RULES = '''You are `VidBriefs`: a concise answerer. 
+RULES = '''You are `VidBriefs`: a concise answerer.
 
 Answer the question using only the numbered parts of the video below.
-Keep it short (concise), and end each point with the number of the part it came from, e.g. [12].
-If the parts do not answer the question report truthfully instead of guessing.'''
+Keep it short (concise).
+For each point, give a brief explanation in your own words and one short, direct quote that supports it.
+Copy consecutive words exactly from one part, preserving spelling, case and punctuation. Use that part's ID.
+Leave out speech marks and citations from the explanation. Do not wrap the quote in speech marks.
+VidBriefs adds the speech marks and part number.
+If the parts do not answer the question, return an empty list of points.'''
+
+
+class Point(BaseModel):
+    explanation: str
+    quote: str
+    part_id: int
+
+
+class Answer(BaseModel):
+    points: list[Point]
+
+
+class UnverifiedAnswer(ValueError):
+    pass
 
 
 def clock(seconds):  # 754.2 -> '12:34'
@@ -31,14 +52,76 @@ def build_prompt(video, question):  # video-or-question rebuilt
     top = top_parts(parts, question)  # Jev's picks for this question, in video order
     numbered = '\n\n'.join(f'[{part.id}] {clock(part.start)}-{clock(part.end)}\n{part.text}' for part in top) # format the top parts with their IDs and timestamps
     # return the selected video parts first, followed by the question
-    return RULES, f'Video: "{video.title}", {length} long, cut into {len(parts)} parts, of which the {len(top)} most relevant to the question are below.\n\nParts:\n{numbered}\n\nQuestion: {question}'
+    prompt = f'Video: "{video.title}", {length} long, cut into {len(parts)} parts, of which the {len(top)} most relevant to the question are below.\n\nParts:\n{numbered}\n\nQuestion: {question}'
+    return prompt, top
+
+
+# keep words and numbers intact, e.g. don't take "5 degrees" from "-5 degrees"
+WORD = re.compile(r"""
+    (?:(?<![\w.])[+−-]?\.? (?=\d))?
+    \w+
+    (?: ['‐‑-]\w+           # e.g. can't or non-toxic
+      | (?<=\d)[.,]\d\w*    # e.g. 1.5M or 100,000
+    )*
+""", re.VERBOSE)
+
+
+def find_quote(text, quote):
+    # a sentence can be split over several captions
+    original = ' '.join(text.split())
+    source = original.replace('’', "'")
+    phrase = ' '.join(quote.split()).replace('’', "'")
+    if not any(char.isalnum() for char in phrase):
+        return None
+
+    inside_word = set()
+    for word in WORD.finditer(source):
+        inside_word.update(range(word.start() + 1, word.end()))
+
+    pattern = re.compile(re.escape(phrase), re.IGNORECASE)
+    start = 0
+    while match := pattern.search(source, start):
+        if match.start() not in inside_word and match.end() not in inside_word:
+            # keep the capitals and apostrophes from the captions
+            return original[match.start():match.end()]
+        # matches can overlap, e.g. "over and over" in "moreover and over and over"
+        start = match.start() + 1
+    return None
+
+
+def format_answer(points, parts):
+    if not points:
+        return 'The selected parts of the video do not answer this question.'
+
+    sources = {part.id: part.text for part in parts}
+    lines = []
+    for point in points:
+        explanation = ' '.join(point.explanation.split())
+        if not explanation or re.search(r'["“”]|(?<!\w)\[\d+\]', explanation):
+            raise UnverifiedAnswer('Missing explanation or extra quotation or citation')
+        if point.part_id not in sources:
+            raise UnverifiedAnswer('The cited part was not in the prompt')
+        quote = find_quote(sources[point.part_id], point.quote)
+        if not quote:
+            raise UnverifiedAnswer('The quote did not match the cited part')
+        lines.append(f'{explanation} “{quote}” [{point.part_id}]')
+    return '\n\n'.join(lines)
 
 
 def ask(video, question):
-    instructions, prompt = build_prompt(video, question) # call intriciate `build_prompt`s for video+question(s) with instructions first
-    return OpenAI().responses.create(  # made per call
-        model=MODEL,
-        reasoning={'effort': EFFORT},
-        instructions=instructions,
-        input=prompt,
-    )
+    prompt, parts = build_prompt(video, question)
+    try:
+        response = OpenAI().responses.parse(  # made per call
+            model=MODEL,
+            reasoning={'effort': EFFORT},  # max reasoning effort
+            instructions=RULES,
+            input=prompt,
+            text_format=Answer,
+        )
+    except ValidationError as error:
+        raise UnverifiedAnswer('Malformed answer') from error
+    if response.status != 'completed':
+        raise UnverifiedAnswer('Incomplete answer')
+    if response.output_parsed is None:
+        raise UnverifiedAnswer('No parsed answer')
+    return format_answer(response.output_parsed.points, parts), response.usage

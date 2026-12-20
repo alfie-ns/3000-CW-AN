@@ -17,7 +17,7 @@ from youtube_transcript_api import (
 )
 
 from .models import Question, Video
-from .res import ask
+from .res import UnverifiedAnswer, ask
 from .serialisers import VideoSerializer
 from .transcripts import fetch_transcript, fully_stored
 
@@ -112,19 +112,19 @@ class AskView(APIView):
 
         start = time.monotonic()
         try:
-            response = ask(video, question.strip())
+            answer, usage = ask(video, question.strip())
+        except UnverifiedAnswer as error:
+            # leave the question and transcript out of the logs
+            log.warning('Unverified answer: %s', error)
+            return Response({'detail': 'The AI service gave no verifiable answer; try again'}, status=502)
         except (OpenAIError, TypeSafeError) as e:
             log.warning('OpenAI or Jev failed: %s', type(e).__name__)  # the app only sees the detail
             for kinds, code, message in ASK_ERRORS + RANK_ERRORS:
                 if isinstance(e, kinds):
                     return Response({'detail': message}, status=code)
 
-        if not response.output_text:  # e.g. cut off before any visible answer
-            log.warning('OpenAI gave no answer for %s: status %s', youtube_id, response.status)
-            return Response({'detail': 'The AI service gave no answer; try again'}, status=502)
-        usage = response.usage
         return Response({
-            'answer': response.output_text,
+            'answer': answer,
             'seconds': round(time.monotonic() - start, 1),  # effort trade-off
             'reasoning_tokens': usage.output_tokens_details.reasoning_tokens if usage else None,
         })
