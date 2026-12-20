@@ -303,6 +303,13 @@ class AskEndpointTests(APITestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['answer'], f'It warns of danger. “first part is unsafe” [{self.part.id}]')
+        self.assertEqual(response.data['points'], [{ # test that the API returns a list of individual answer points
+            'explanation': 'It warns of danger.',
+            'quote': 'first part is unsafe',
+            'part_id': self.part.id,
+            'part_start': 0.0,
+            'part_end': 5.0,
+        }])
         self.assertEqual(response.data['reasoning_tokens'], 42)
         sent = parse.call_args.kwargs
         self.assertIs(sent['text_format'], Answer)

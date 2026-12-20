@@ -113,7 +113,7 @@ class AskView(APIView):
 
         start = time.monotonic()
         try:
-            answer, usage = ask(video, question.strip())
+            result, usage = ask(video, question.strip())
         except UnverifiedAnswer as error:
             # leave the question and transcript out of the logs
             log.warning('Unverified answer: %s', error)
@@ -128,7 +128,7 @@ class AskView(APIView):
                     return Response({'detail': message}, status=code)
 
         return Response({
-            'answer': answer,
+            **result, # ** because result now contains both 'answer' and 'points'
             'seconds': round(time.monotonic() - start, 1),  # effort trade-off
             # if OpenAI leaves usage out we don't know how many tokens it used
             'reasoning_tokens': usage.output_tokens_details.reasoning_tokens if usage else None,

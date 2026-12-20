@@ -104,11 +104,15 @@ def find_quote(text, quote):
 
 def format_answer(points, parts):
     if not points:
-        return 'The selected parts of the video do not answer this question.'
+        return {
+        'answer': 'The selected parts of the video do not answer this question.',
+        'points': [],
+    }
 
     # look up just the parts OpenAI saw, using their original IDs
-    sources = {part.id: part.text for part in parts}
+    sources = {part.id: part for part in parts} # disregard part.text because we were previously creating a dictionary that associated each part's ID with its text alone
     lines = []
+    verified = []
     for point in points:
         explanation = ' '.join(point.explanation.split())
         # reject extra double speech marks and IDs like [123] but still allow arr[0]
@@ -116,12 +120,23 @@ def format_answer(points, parts):
             raise UnverifiedAnswer('Missing explanation or extra quotation or citation')
         if point.part_id not in sources:
             raise UnverifiedAnswer('The cited part was not in the prompt')
-        # finding the words in the cited part doesn't tell us whether the explanation is right
-        quote = find_quote(sources[point.part_id], point.quote)
+        # find_quote() expects text, and we're now passing it an entire Part object.
+        part = sources[point.part_id]
+        quote = find_quote(part.text, point.quote)
         if not quote:
             raise UnverifiedAnswer('The quote did not match the cited part')
         lines.append(f'{explanation} “{quote}” [{point.part_id}]')
-    return '\n\n'.join(lines)
+        verified.append({
+            'explanation': explanation,
+            'quote': quote,
+            'part_id': part.id,
+            'part_start': part.start,
+            'part_end': part.end,
+        })
+    return {
+        'answer': '\n\n'.join(lines),
+        'points': verified,
+    }
 
 
 def ask(video, question):
