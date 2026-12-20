@@ -7,11 +7,13 @@ from pydantic import ValidationError
 from requests import ConnectionError
 from rest_framework.test import APITestCase
 from typesafe_sdk import TypeSafeAPIConnectionError, TypeSafeError
+from yt_dlp.utils import DownloadError
 from youtube_transcript_api import (
     AgeRestricted, FetchedTranscriptSnippet, InvalidVideoId, IpBlocked, NoTranscriptFound,
     PoTokenRequired, TranscriptsDisabled, VideoUnavailable,
 )
 
+from .metadata import video_info
 from .models import Video, TranscriptSegment, Part, Question
 from .parts import MAX_SECONDS, MAX_WORDS, cut_parts
 from .ranking import TOP, score_parts, top_parts
@@ -130,6 +132,13 @@ class CutPartsTests(TestCase):
             fetch_transcript('abcdefghijk')
         self.assertEqual((TranscriptSegment.objects.count(), Part.objects.count()), (30, 3))  # old line gone, no duplicates
 
+    def test_rebuilt_video_takes_the_real_title(self):  # a row saved before yt-dlp
+        Video.objects.create(youtube_id='abcdefghijk', title='abcdefghijk')
+        with patch('briefs.transcripts.YouTubeTranscriptApi') as api, patch('briefs.transcripts.video_info', return_value={'title': 'Real title', 'duration': 150}):
+            api.return_value.fetch.return_value = lines(30)
+            fetch_transcript('abcdefghijk')
+        self.assertEqual((Video.objects.get().title, Video.objects.get().duration), ('Real title', 150))
+
 
 class YouTubeIdTests(TestCase):
 
@@ -228,6 +237,21 @@ class VideoEndpointTests(APITestCase):
                 self.assertEqual(response.status_code, code)
                 self.assertIn('detail', response.data)
         self.assertFalse(Video.objects.exists())
+
+    def test_new_link_takes_title_and_duration_from_yt_dlp(self, api):
+        api.return_value.fetch.return_value = FAKE_CAPTIONS
+        with patch('briefs.transcripts.video_info', return_value={'title': 'Real title', 'duration': 1120}):
+            response = self.post({'url': 'https://youtu.be/abcdefghijk'})
+        self.assertEqual(response.data['title'], 'Real title')
+        self.assertEqual(response.data['duration'], 1120)
+
+    @patch('briefs.transcripts.video_info', new=video_info)  # the real one, over the class's stand-in
+    @patch('briefs.metadata.YoutubeDL')
+    def test_yt_dlp_failure_keeps_the_id_as_title(self, ydl, api):
+        api.return_value.fetch.return_value = FAKE_CAPTIONS
+        ydl.return_value.__enter__.return_value.extract_info.side_effect = DownloadError('blocked')
+        response = self.post({'url': 'https://youtu.be/abcdefghijk'})
+        self.assertEqual((response.status_code, response.data['title'], response.data['duration']), (201, 'abcdefghijk', None))
 
 
 # NOTE: Tests for find_quote, i.e., which words from the captions we can put in speech marks
